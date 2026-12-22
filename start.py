@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
 HF·WATCH — start.py
-Serves hf-watch.html + proxies DX cluster data.
+Serves index.html + proxies DX cluster data.
 Usage:  python start.py
-Open:   http://localhost:8080/hf-watch.html
+Open:   http://localhost:8080/
 """
 
-import os, sys, ssl, json, time, hashlib, sqlite3, threading, urllib.request, urllib.parse
-from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+import os, re, sys, ssl, hmac, json, time, base64, hashlib, secrets, sqlite3, threading
+import ipaddress, math, urllib.request, urllib.parse
+from collections import deque
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
@@ -25,6 +27,39 @@ DB_PATH = os.environ.get('HFW_STATS_DB', os.path.join(os.getcwd(), 'hfwatch-stat
 # is just a fixed baseline the real count keeps growing from.
 STATS_SEED = int(os.environ.get('HFW_STATS_SEED', '7200'))
 
+# ── Visitor hash key ──────────────────────────────────────────────────────────
+# A plain hash of an IPv4 address can be reversed by trying all 4 billion of
+# them, so visitor hashes are keyed with a secret. Set HFW_HASH_KEY, or let one
+# be generated next to the stats DB. It must stay the same across restarts for
+# returning visitors to be recognised.
+_hash_key = b''
+
+def _load_hash_key() -> bytes:
+    env = os.environ.get('HFW_HASH_KEY', '')
+    if env:
+        return env.encode('utf-8')
+    path = DB_PATH + '.key'
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        with open(path, 'rb') as f:
+            key = f.read().strip()
+        if not key:
+            raise RuntimeError(f'{path} is empty; delete it to generate a new key')
+        return key
+    key = secrets.token_hex(32).encode('ascii')
+    with os.fdopen(fd, 'wb') as f:
+        f.write(key)
+    return key
+
+def _keyed(legacy_hash: str) -> str:
+    return hmac.new(_hash_key, legacy_hash.encode('utf-8'), hashlib.sha256).hexdigest()[:20]
+
+def hash_ip(ip: str) -> str:
+    # Keyed over the pre-0.8.2 hash, so old rows can be upgraded in place
+    # (see init_db) and still match the same visitor.
+    return _keyed(hashlib.sha256(ip.encode('utf-8')).hexdigest()[:20])
+
 def _db():
     """Open a DB connection with WAL mode for safe concurrent access."""
     conn = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
@@ -32,6 +67,8 @@ def _db():
     return conn
 
 def init_db():
+    global _hash_key
+    _hash_key = _load_hash_key()
     with _db() as db:
         db.execute('''CREATE TABLE IF NOT EXISTS visits (
             id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,6 +98,15 @@ def init_db():
         )''')
         db.execute('CREATE INDEX IF NOT EXISTS idx_feature_ts ON feature_events(ts)')
         db.commit()
+
+        # One-time upgrade: replace the old unkeyed IP hashes with keyed ones.
+        # user_version is set in the same transaction, so it can't run twice.
+        db.create_function('keyed', 1, _keyed, deterministic=True)
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute('PRAGMA user_version').fetchone()[0] < 1:
+            db.execute('UPDATE visits SET ip_hash = keyed(ip_hash)')
+            db.execute('PRAGMA user_version = 1')
+        db.commit()
     safe_print(f'  DB    stats → {DB_PATH}')
 
 # ── GeoIP (best-effort, country-level only) ───────────────────────────────────
@@ -71,10 +117,10 @@ _geoip_cache = {}   # ip_hash -> (country_code_or_None, looked_up_at)
 _GEOIP_TTL   = 86400
 
 def _is_private_ip(ip: str) -> bool:
-    if not ip or ip in ('127.0.0.1', '::1', 'localhost'):
+    try:
+        return not ipaddress.ip_address(ip).is_global
+    except ValueError:
         return True
-    return ip.startswith(('10.', '192.168.', '169.254.')) or \
-           any(ip.startswith(f'172.{n}.') for n in range(16, 32))
 
 def geoip_lookup(ip: str, ip_hash: str):
     """Return a 2-letter country code for ip, or None if it can't be resolved."""
@@ -93,15 +139,17 @@ def geoip_lookup(ip: str, ip_hash: str):
             cc = json.loads(r.read()).get('countryCode') or None
     except Exception as e:
         safe_print(f'  GeoIP ✗  {e}')
+    if len(_geoip_cache) > 10000:
+        _geoip_cache.clear()
     _geoip_cache[ip_hash] = (cc, time.time())
     return cc
 
 def record_visit(ip: str):
-    """Log a page load. IP is one-way hashed — never stored in plain text.
+    """Log a page load. IP is hashed with a secret key — never stored in plain text.
     The country lookup is resolved in a background thread and back-filled
     afterward, so a slow or unreachable geoip service never delays the
     response — record_visit itself only ever does one fast local insert."""
-    ip_hash = hashlib.sha256(ip.encode('utf-8')).hexdigest()[:20]
+    ip_hash = hash_ip(ip)
     ts      = int(time.time())
     try:
         with _db() as db:
@@ -159,7 +207,7 @@ def get_stats() -> dict:
         return {'active': active, 'total': total}
     except Exception as e:
         safe_print(f'  DB ✗  get_stats: {e}')
-        return {'active': 0, 'total': 0, 'error': str(e)}
+        return {'active': 0, 'total': 0, 'error': 'Stats unavailable'}
 
 def get_analytics() -> dict:
     """Fuller breakdown for the Settings → Analytics panel: 30-day traffic
@@ -207,7 +255,7 @@ def get_analytics() -> dict:
         }
     except Exception as e:
         safe_print(f'  DB ✗  get_analytics: {e}')
-        return {'error': str(e)}
+        return {'error': 'Analytics unavailable'}
 
 ssl_ctx = ssl.create_default_context()
 
@@ -218,14 +266,71 @@ def safe_print(msg):
     except Exception:
         print(msg.encode('ascii', errors='replace').decode('ascii'))
 
-def fetch_url(url, timeout=12):
-    req = urllib.request.Request(url, headers={
+MAX_UPSTREAM = 20 * 1024 * 1024   # refuse absurdly large upstream replies
+
+def fetch_url(url, timeout=12, data=None, headers=None):
+    """GET (or POST, when data is given) an upstream URL → (content_type, body)."""
+    req = urllib.request.Request(url, data=data, headers={
         'User-Agent': 'Mozilla/5.0 HF-WATCH/2.0',
         'Accept': 'application/json, text/plain, */*',
+        **(headers or {}),
     })
     ctx = ssl_ctx if url.startswith('https') else None
     with urllib.request.urlopen(req, context=ctx, timeout=timeout) as r:
-        return r.status, dict(r.headers), r.read()
+        body = r.read(MAX_UPSTREAM + 1)
+        if len(body) > MAX_UPSTREAM:
+            raise ValueError('upstream reply too large')
+        return r.headers.get('Content-Type', ''), body
+
+# ── Abuse limits ──────────────────────────────────────────────────────────────
+class RateLimiter:
+    """Sliding one-minute window per key. In memory, so it resets on restart."""
+    MAX_KEYS = 20000
+
+    def __init__(self):
+        self._hits, self._lock = {}, threading.Lock()
+
+    def allow(self, key, limit: int) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._hits) > self.MAX_KEYS:
+                self._hits = {k: q for k, q in self._hits.items() if q and q[-1] > now - 60}
+                if len(self._hits) > self.MAX_KEYS:
+                    self._hits.clear()
+            q = self._hits.setdefault(key, deque())
+            while q and q[0] <= now - 60:
+                q.popleft()
+            if len(q) >= limit:
+                return False
+            q.append(now)
+            return True
+
+_limiter = RateLimiter()
+
+# Requests per minute: (per visitor, everyone together). The shared cap still
+# holds if someone sends a different fake address with every request.
+LIMITS = {
+    'visit': (30,   600),
+    'track': (60,   1200),
+    'qrz':   (60,   300),
+    'owm':   (1000, 6000),
+}
+
+class CachedFetch:
+    """Share one upstream result between all visitors for ttl seconds, so page
+    traffic can't be turned into a flood against the upstream service."""
+    FAIL_TTL = 10
+
+    def __init__(self, fn, ttl):
+        self._fn, self._ttl = fn, ttl
+        self._lock, self._value, self._expires = threading.Lock(), None, 0.0
+
+    def get(self):
+        with self._lock:
+            if time.monotonic() >= self._expires:
+                ok, self._value = self._fn()
+                self._expires = time.monotonic() + (self._ttl if ok else self.FAIL_TTL)
+            return self._value
 
 def parse_spots(data: bytes) -> list:
     try:
@@ -262,18 +367,16 @@ def parse_spots(data: bytes) -> list:
 
             de_info = ci.get(de, [])
             dx_info = ci.get(dx, [])
-            if len(de_info) >= 8:
+            for who, info in (('de', de_info), ('dx', dx_info)):
+                if len(info) < 8:
+                    continue
                 try:
-                    spot['de_lat'] = float(de_info[6])
-                    spot['de_lon'] = float(de_info[7])
+                    lat, lon = float(info[6]), float(info[7])
                 except (ValueError, TypeError):
-                    pass
-            if len(dx_info) >= 8:
-                try:
-                    spot['dx_lat'] = float(dx_info[6])
-                    spot['dx_lon'] = float(dx_info[7])
-                except (ValueError, TypeError):
-                    pass
+                    continue
+                # NaN/Infinity isn't valid JSON — the browser would reject the lot
+                if math.isfinite(lat) and math.isfinite(lon):
+                    spot[f'{who}_lat'], spot[f'{who}_lon'] = lat, lon
 
             spots.append(spot)
         except Exception:
@@ -281,36 +384,130 @@ def parse_spots(data: bytes) -> list:
 
     return spots
 
-class Handler(SimpleHTTPRequestHandler):
+def load_spots():
+    """→ (ok, spots list or {'error': ...}) from the DX cluster."""
+    try:
+        _, data = fetch_url('http://www.dxwatch.com/dxsd1/s.php?c=100')
+        spots = parse_spots(data)
+        if spots:
+            safe_print(f'  DX ✓  {len(spots)} spots')
+            record_proxy_call('dx', True)
+            return True, spots
+        safe_print(f'  DX ✗  0 spots parsed from {len(data)}b')
+    except Exception as e:
+        safe_print(f'  DX ✗  {type(e).__name__}: {e}')
+    record_proxy_call('dx', False)
+    return False, {'error': 'DX cluster unavailable'}
 
-    def do_OPTIONS(self):
-        self.send_response(200)
-        self._cors(); self.end_headers()
+def load_hamqsl():
+    """→ (ok, solar XML bytes or None)."""
+    try:
+        _, data = fetch_url('https://www.hamqsl.com/solarxml.php',
+                            headers={'User-Agent': 'HF-WATCH/2.0', 'Accept': 'text/xml, */*'})
+        record_proxy_call('hamqsl', True)
+        return True, data
+    except Exception as e:
+        safe_print(f'  HamQSL proxy error: {e}')
+        record_proxy_call('hamqsl', False)
+        return False, None
 
-    def _real_ip(self):
-        """Prefer X-Forwarded-For (set by Render's proxy) over the raw socket
-        address, which behind any reverse proxy is just the proxy itself —
-        not the visitor. Falls back to the socket address for local runs."""
-        xff = self.headers.get('X-Forwarded-For', '')
-        return xff.split(',')[0].strip() if xff else self.client_address[0]
+# Shorter than the client's minimum refresh (30 s for DX, 5 min for solar).
+_spots  = CachedFetch(load_spots,  25)
+_hamqsl = CachedFetch(load_hamqsl, 240)
 
+# ── Static files ──────────────────────────────────────────────────────────────
+# Only these are ever served. Everything else in this folder (source, .git, the
+# stats DB) stays private. Add new assets here explicitly.
+STATIC = {
+    '/':              ('index.html',  'text/html; charset=utf-8'),
+    '/index.html':    ('index.html',  'text/html; charset=utf-8'),
+    '/hf-watch.html': ('index.html',  'text/html; charset=utf-8'),
+    '/leaflet.js':    ('leaflet.js',  'text/javascript; charset=utf-8'),
+    '/leaflet.css':   ('leaflet.css', 'text/css; charset=utf-8'),
+}
+
+# Content-Security-Policy for the page: the second line of defence if some
+# untrusted text ever reaches innerHTML unescaped. The page's own <script> is
+# allowed by hash, so injected scripts and on*="" attributes don't run.
+# A new external data source or image host must be added here.
+PAGE_CSP = '; '.join((
+    "default-src 'none'",
+    "script-src 'self' {hashes}",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    'font-src https://fonts.gstatic.com',
+    "img-src 'self' data: https://server.arcgisonline.com https://tile.openstreetmap.org "
+    'https://*.rainviewer.com https://services.swpc.noaa.gov https://sdo.gsfc.nasa.gov',
+    "connect-src 'self' https://services.swpc.noaa.gov https://api.hamdb.org https://api.rainviewer.com",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'self'",
+))
+DATA_CSP = "default-src 'none'; frame-ancestors 'none'"
+
+def page_csp(html: bytes) -> str:
+    # Browsers hash the script after normalising line endings.
+    text = html.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+    hashes = [base64.b64encode(hashlib.sha256(m).digest()).decode('ascii')
+              for m in re.findall(rb'<script>(.*?)</script>', text, re.S)]
+    return PAGE_CSP.replace('{hashes}', ' '.join(f"'sha256-{h}'" for h in hashes))
+
+# ── Request validation ────────────────────────────────────────────────────────
+MAX_BODY    = 4096
+OWM_PATH    = re.compile(r'/owm/((?:clouds|wind|temp|precipitation)_new/\d{1,2}/\d{1,8}/\d{1,8}\.png)'
+                         r'\?appid=([A-Za-z0-9]{1,64})')
+QRZ_KEY     = re.compile(r'[A-Za-z0-9-]{1,64}')
+QRZ_OPTIONS = re.compile(r'MAX:\d{1,4},AFTERLOGID:\d{1,20}')
+
+# Everything index.html reports through track(). /track is open to anyone, so
+# only these exact values are stored.
+TRACK_EVENTS = {
+    'view':            {'grid', 'aurora', 'solar', 'weather'},
+    'band_filter':     {'160', '80', '60', '40', '30', '20', '17', '15', '12', '10', '6'},
+    'callsign_lookup': {''},
+}
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'hf-watch'
+    sys_version    = ''
+    timeout        = 30    # drop connections that stall mid-request
+
+    def _client_ip(self):
+        """The visitor's address. Behind Render the socket address is only the
+        proxy. CF-Connecting-IP comes first because Cloudflare overwrites it,
+        while a visitor can put their own value at the front of
+        X-Forwarded-For. Neither can be trusted when running without a proxy,
+        so use this for stats and rate limits only, never for access control."""
+        for value in (self.headers.get('CF-Connecting-IP', ''),
+                      self.headers.get('X-Forwarded-For', '').split(',')[0]):
+            try:
+                return str(ipaddress.ip_address(value.strip()))
+            except ValueError:
+                continue
+        return self.client_address[0]
+
+    def _allow(self, bucket):
+        each, everyone = LIMITS[bucket]
+        return _limiter.allow((bucket, self._client_ip()), each) and \
+               _limiter.allow((bucket, None), everyone)
+
+    # ── Routing ──
     def do_GET(self):
-        if self.path.startswith('/spots'):
+        path = self.path.split('?')[0]
+        if path == '/spots':
             self._serve_dx()
-        elif self.path.startswith('/owm/'):
+        elif path.startswith('/owm/'):
             self._proxy_owm()
-        elif self.path == '/hamqsl':
+        elif path == '/hamqsl':
             self._proxy_hamqsl()
-        elif self.path == '/stats':
-            self._serve_stats()
-        elif self.path == '/analytics':
-            self._serve_analytics()
+        elif path == '/stats':
+            self._json_response(get_stats())
+        elif path == '/analytics':
+            self._json_response(get_analytics())
         else:
-            # Record a visit whenever the main app page is loaded
-            clean = self.path.split('?')[0].rstrip('/')
-            if clean in ('', '/hf-watch.html', '/index.html'):
-                record_visit(self._real_ip())
-            super().do_GET()
+            self._serve_static(path)
+
+    def do_HEAD(self):
+        self._serve_static(self.path.split('?')[0])
 
     def do_POST(self):
         if self.path == '/qrz-log':
@@ -318,25 +515,85 @@ class Handler(SimpleHTTPRequestHandler):
         elif self.path == '/track':
             self._track_event()
         else:
-            self.send_response(405)
+            self._json_response({'error': 'Not found'}, 404)
+
+    # ── Responses ──
+    def _send(self, status, ctype, body, cache='no-store', csp=DATA_CSP, extra=()):
+        self.send_response(status)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', cache)
+        self.send_header('Content-Security-Policy', csp)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        # Not no-referrer: OpenStreetMap's tile servers require a Referer.
+        self.send_header('Referrer-Policy', 'strict-origin-when-cross-origin')
+        for name, value in extra:
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def _json_response(self, obj, status=200):
+        self._send(status, 'application/json', json.dumps(obj).encode('utf-8'))
+
+    def _read_json(self):
+        """Parse a small JSON object body, or answer with an error and return
+        None. Requiring the JSON content type also stops other websites from
+        posting here through a visitor's browser."""
+        if self.headers.get_content_type() != 'application/json':
+            self._json_response({'error': 'Expected application/json'}, 415)
+            return None
+        length = self.headers.get('Content-Length', '')
+        if not re.fullmatch(r'[0-9]{1,9}', length) or int(length) > MAX_BODY:
+            self._json_response({'error': 'Bad request size'}, 413)
+            return None
+        try:
+            body = json.loads(self.rfile.read(int(length)))
+        except (ValueError, RecursionError):
+            body = None
+        if not isinstance(body, dict):
+            self._json_response({'error': 'Bad JSON'}, 400)
+            return None
+        return body
+
+    # ── Endpoints ──
+    def _serve_static(self, path):
+        entry = STATIC.get(path)
+        if not entry:
+            self._send(404, 'text/plain; charset=utf-8', b'Not found')
+            return
+        name, ctype = entry
+        with open(name, 'rb') as f:
+            body = f.read()
+        is_page = name == 'index.html'
+        if is_page and self.command == 'GET' and self._allow('visit'):
+            record_visit(self._client_ip())
+        csp  = page_csp(body) if is_page else DATA_CSP
+        etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'
+        # Proxies may weaken the tag (W/"...") when they compress the response.
+        if etag in self.headers.get('If-None-Match', ''):
+            self.send_response(304)
+            self.send_header('ETag', etag)
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Content-Security-Policy', csp)
             self.end_headers()
-
-    def _serve_stats(self):
-        self._json_response(get_stats())
-
-    def _serve_analytics(self):
-        self._json_response(get_analytics())
+            return
+        self._send(200, ctype, body, cache='no-cache', csp=csp, extra=[('ETag', etag)])
 
     def _track_event(self):
         """Client-reported UI interaction — see track() in index.html."""
-        try:
-            length = int(self.headers.get('Content-Length', 0))
-            body   = json.loads(self.rfile.read(length)) if length else {}
-            event  = str(body.get('event', '')).strip()
-            if event:
-                record_feature_event(event, str(body.get('detail', '')))
-        except Exception:
-            pass
+        body = self._read_json()
+        if body is None:
+            return
+        event, detail = body.get('event'), body.get('detail', '')
+        if not (isinstance(event, str) and isinstance(detail, str)
+                and detail in TRACK_EVENTS.get(event, ())):
+            self._json_response({'error': 'Unknown event'}, 400)
+            return
+        if not self._allow('track'):
+            self._json_response({'error': 'Too many requests'}, 429)
+            return
+        record_feature_event(event, detail)
         self._json_response({'ok': True})
 
     def _proxy_qrz_log(self):
@@ -344,165 +601,98 @@ class Handler(SimpleHTTPRequestHandler):
         Proxy POST requests to the QRZ Logbook API.
         Client sends JSON {key, options} → we POST to QRZ → return parsed response.
         """
+        body = self._read_json()
+        if body is None:
+            return
+        key  = str(body.get('key', '')).strip()
+        opts = str(body.get('options', 'MAX:250,AFTERLOGID:0'))
+        if not QRZ_KEY.fullmatch(key):
+            self._json_response({'error': 'Missing or malformed QRZ API key'})
+            return
+        if not QRZ_OPTIONS.fullmatch(opts):
+            self._json_response({'error': 'Unsupported options'}, 400)
+            return
+        if not self._allow('qrz'):
+            self._json_response({'error': 'Too many requests — wait a minute and try again'})
+            return
+
         try:
-            length = int(self.headers.get('Content-Length', 0))
-            body   = json.loads(self.rfile.read(length))
-            key    = body.get('key', '').strip()
-            opts   = body.get('options', 'MAX:250,AFTERLOGID:0')
-
-            if not key:
-                self._json_response({'error': 'No API key provided'})
-                return
-
-            post_data = urllib.parse.urlencode({
-                'KEY':    key,
-                'ACTION': 'FETCH',
-                'OPTION': opts,
-            }).encode('utf-8')
-
-            req = urllib.request.Request(
+            _, raw = fetch_url(
                 'https://logbook.qrz.com/api',
-                data=post_data,
-                method='POST',
+                timeout=20,
+                data=urllib.parse.urlencode({
+                    'KEY':    key,
+                    'ACTION': 'FETCH',
+                    'OPTION': opts,
+                }).encode('utf-8'),
                 headers={
                     'User-Agent':   f'HF-WATCH/{PORT} (hf-watch)',
                     'Content-Type': 'application/x-www-form-urlencoded',
-                }
-            )
-            with urllib.request.urlopen(req, context=ssl_ctx, timeout=20) as r:
-                raw = r.read().decode('utf-8')
-
-            # QRZ returns URL-encoded name=value pairs
-            parsed = dict(urllib.parse.parse_qsl(raw, keep_blank_values=True))
-            result = parsed.get('RESULT', '').upper()
-
-            if result == 'OK':
-                record_proxy_call('qrz', True)
-                self._json_response({
-                    'result': 'OK',
-                    'adif':   parsed.get('ADIF', ''),
-                    'count':  parsed.get('COUNT', '0'),
-                    'logids': parsed.get('LOGIDS', ''),
                 })
-            else:
-                msg = parsed.get('REASON') or parsed.get('ERROR') or raw[:200]
-                safe_print(f'  QRZ ✗  {msg}')
-                record_proxy_call('qrz', False)
-                self._json_response({'error': msg, 'result': result})
-
+            # QRZ returns URL-encoded name=value pairs
+            parsed = dict(urllib.parse.parse_qsl(raw.decode('utf-8'), keep_blank_values=True))
         except Exception as e:
             safe_print(f'  QRZ !! {type(e).__name__}: {e}')
             record_proxy_call('qrz', False)
-            self._json_response({'error': f'{type(e).__name__}: {e}'})
+            self._json_response({'error': 'Could not reach QRZ'})
+            return
 
-    def _json_response(self, obj):
-        body = json.dumps(obj).encode('utf-8')
-        self.send_response(200)
-        self._cors()
-        self.send_header('Content-Type', 'application/json')
-        self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-store')
-        self.end_headers()
-        self.wfile.write(body)
+        result = parsed.get('RESULT', '').upper()
+        if result == 'OK':
+            record_proxy_call('qrz', True)
+            self._json_response({
+                'result': 'OK',
+                'adif':   parsed.get('ADIF', ''),
+                'count':  parsed.get('COUNT', '0'),
+                'logids': parsed.get('LOGIDS', ''),
+            })
+        else:
+            msg = parsed.get('REASON') or parsed.get('ERROR') or 'Unexpected reply from QRZ'
+            safe_print(f'  QRZ ✗  {msg}')
+            record_proxy_call('qrz', False)
+            self._json_response({'error': msg, 'result': result})
 
     def _proxy_hamqsl(self):
         """Proxy HamQSL solar XML — their server doesn't send CORS headers."""
-        try:
-            req = urllib.request.Request(
-                'https://www.hamqsl.com/solarxml.php',
-                headers={'User-Agent': 'HF-WATCH/2.0', 'Accept': 'text/xml, */*'}
-            )
-            with urllib.request.urlopen(req, context=ssl_ctx, timeout=12) as r:
-                data = r.read()
-                ct = r.headers.get('Content-Type', 'text/xml')
-            record_proxy_call('hamqsl', True)
-            self.send_response(200)
-            self._cors()
-            self.send_header('Content-Type', ct)
-            self.send_header('Content-Length', str(len(data)))
-            self.send_header('Cache-Control', 'public, max-age=300')
-            self.end_headers()
-            self.wfile.write(data)
-        except Exception as e:
-            safe_print(f'  HamQSL proxy error: {e}')
-            record_proxy_call('hamqsl', False)
-            self.send_response(502)
-            self.end_headers()
+        data = _hamqsl.get()
+        if data is None:
+            self._json_response({'error': 'HamQSL unavailable'}, 502)
+        else:
+            self._send(200, 'text/xml', data, cache='public, max-age=300')
 
     def _proxy_owm(self):
         # /owm/{layer}/{z}/{x}/{y}.png?appid={key}
         # Proxies OWM tile requests to bypass browser CORS restrictions
+        m = OWM_PATH.fullmatch(self.path)
+        if not m:
+            self._json_response({'error': 'Bad tile request'}, 400)
+            return
+        if not self._allow('owm'):
+            self._json_response({'error': 'Too many requests'}, 429)
+            return
         try:
-            req = urllib.request.Request(
-                f'https://tile.openweathermap.org/map{self.path[4:]}',
-                headers={'User-Agent': 'HF-WATCH/2.0'}
-            )
-            with urllib.request.urlopen(req, context=ssl_ctx, timeout=10) as r:
-                data = r.read()
-                ct = r.headers.get('Content-Type', 'image/png')
-            record_proxy_call('owm', True)
-            self.send_response(200)
-            self._cors()
-            self.send_header('Content-Type', ct)
-            self.send_header('Content-Length', str(len(data)))
-            self.send_header('Cache-Control', 'public, max-age=600')
-            self.end_headers()
-            self.wfile.write(data)
+            ctype, data = fetch_url(
+                f'https://tile.openweathermap.org/map/{m[1]}?appid={m[2]}',
+                timeout=10, headers={'User-Agent': 'HF-WATCH/2.0'})
+            if not ctype.startswith('image/png'):
+                raise ValueError(f'unexpected content type {ctype!r}')
         except Exception as e:
             safe_print(f'  OWM tile error: {e}')
             record_proxy_call('owm', False)
-            self.send_response(502)
-            self.end_headers()
+            self._json_response({'error': 'Tile unavailable'}, 502)
+            return
+        record_proxy_call('owm', True)
+        # private: the URL contains the visitor's own API key
+        self._send(200, 'image/png', data, cache='private, max-age=600')
 
     def _serve_dx(self):
-        result = {'error': 'No data'}
-
-        try:
-            url = 'http://www.dxwatch.com/dxsd1/s.php?c=100'
-            status, headers, data = fetch_url(url)
-            spots = parse_spots(data)
-            if spots:
-                safe_print(f'  DX ✓  {len(spots)} spots')
-                result = spots
-                record_proxy_call('dx', True)
-            else:
-                result = {'error': f'0 spots parsed from {len(data)}b'}
-                record_proxy_call('dx', False)
-        except Exception as e:
-            safe_print(f'  DX ✗  {type(e).__name__}: {e}')
-            result = {'error': f'{type(e).__name__}: {e}'}
-            record_proxy_call('dx', False)
-
-        # Serialize — strip NaN coords and retry if needed
-        try:
-            body = json.dumps(result, ensure_ascii=True, allow_nan=False).encode('utf-8')
-        except (ValueError, TypeError):
-            if isinstance(result, list):
-                for spot in result:
-                    for k in ('de_lat', 'de_lon', 'dx_lat', 'dx_lon'):
-                        spot.pop(k, None)
-            body = json.dumps(result, ensure_ascii=True).encode('utf-8')
-
-        # Always send response
-        try:
-            self.send_response(200)
-            self._cors()
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
-            self.end_headers()
-            self.wfile.write(body)
-            self.wfile.flush()
-        except Exception as e:
-            safe_print(f'  DX    response write error: {e}')
-
-    def _cors(self):
-        self.send_header('Access-Control-Allow-Origin',  '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', '*')
+        self._json_response(_spots.get())
 
     def log_message(self, fmt, *args):
-        path = str(args[0]) if args else ''
+        # Drop the query string (it can hold an API key) and any control
+        # characters a client could use to forge or garble log lines.
+        path = re.sub(r'\?\S*', '', str(args[0])) if args else ''
+        path = ''.join(c if c.isprintable() else '?' for c in path)
         code = str(args[1]) if len(args) > 1 else ''
         skip = ('.css','.js','.png','.ico','.woff','.map','leaflet','favicon')
         if not any(s in path for s in skip):
@@ -516,7 +706,7 @@ if __name__ == '__main__':
   |  Serving from:                               |
   |  {os.getcwd():<44s}|
   |                                              |
-  |  Open -> http://localhost:{PORT}/hf-watch.html  |
+  |  Open -> http://localhost:{PORT}/               |
   |  Press  Ctrl+C  to stop                      |
   +----------------------------------------------+
 ''')

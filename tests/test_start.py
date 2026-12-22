@@ -55,6 +55,10 @@ class Http(unittest.TestCase):
         self.assertEqual(self.post('/track', {'event': 'x' * 5000})[0].status, 413)
         self.assertEqual(self.req('/track', 'POST', None, Content_Type='application/json', Content_Length='-1')[0].status, 413)
 
+    def test_stats_carry_the_site_version(self):
+        self.assertEqual(json.loads(self.req('/stats')[1])['version'], start.SITE_VERSION)
+        self.assertEqual(start.SITE_VERSION, start._site_version())
+
     def test_track_rate_limit(self):
         codes = [self.post('/track', {'event': 'view', 'detail': 'grid'})[0].status for _ in range(65)]
         self.assertEqual((codes.count(200), codes.count(429)), (60, 5))

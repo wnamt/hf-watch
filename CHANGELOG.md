@@ -2,6 +2,12 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## v0.10.0 (2026-12-22)
+
+- New: open dashboards reload themselves within a few minutes of an update, once
+  nobody has touched them for a minute and Settings is closed. They come back
+  with the same view, layers and filters.
+
 ## v0.9.0 (2026-12-22)
 
 - Fix: the greyline now moves on its own every minute, not only when the map moves.

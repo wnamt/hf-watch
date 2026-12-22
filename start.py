@@ -6,9 +6,10 @@ Usage:  python start.py
 Open:   http://localhost:8080/
 """
 
-import os, re, sys, ssl, hmac, json, time, base64, hashlib, secrets, sqlite3, threading
+import os, re, sys, ssl, hmac, json, time, hashlib, secrets, sqlite3, threading
 import ipaddress, math, urllib.request, urllib.parse
 from collections import deque
+from contextlib import contextmanager
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
@@ -20,6 +21,9 @@ PORT = 8080
 # persistence, e.g. '/data/hfwatch-stats.db'. Defaults to the app directory,
 # which persists across restarts but resets on redeploys.
 DB_PATH = os.environ.get('HFW_STATS_DB', os.path.join(os.getcwd(), 'hfwatch-stats.db'))
+
+# Owner's key for /analytics (Settings → Analytics). Without one, nobody can read them.
+ADMIN_KEY = os.environ.get('HFW_ADMIN_KEY', '').strip()
 
 # Historical total from before HFW_STATS_DB pointed at persistent storage —
 # added on top of the live DB count so the counter doesn't look like it
@@ -60,11 +64,17 @@ def hash_ip(ip: str) -> str:
     # (see init_db) and still match the same visitor.
     return _keyed(hashlib.sha256(ip.encode('utf-8')).hexdigest()[:20])
 
+@contextmanager
 def _db():
-    """Open a DB connection with WAL mode for safe concurrent access."""
-    conn = sqlite3.connect(DB_PATH, timeout=10, check_same_thread=False)
-    conn.execute('PRAGMA journal_mode=WAL')
-    return conn
+    """A DB connection in WAL mode for safe concurrent access. Commits on
+    success, rolls back on error, and always closes."""
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    try:
+        conn.execute('PRAGMA journal_mode=WAL')
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 def init_db():
     global _hash_key
@@ -97,8 +107,12 @@ def init_db():
             ts       INTEGER NOT NULL
         )''')
         db.execute('CREATE INDEX IF NOT EXISTS idx_feature_ts ON feature_events(ts)')
-        db.commit()
+
+        # Running totals that outlive the rows they were counted from.
+        db.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)')
+
     _upgrade_ip_hashes()
+    prune_db()
     safe_print(f'  DB    stats → {DB_PATH}')
 
 def _upgrade_ip_hashes():
@@ -131,10 +145,44 @@ def _upgrade_ip_hashes():
             db.execute('PRAGMA user_version = 1')
         db.commit()
 
+# ── Clearing out old rows ─────────────────────────────────────────────────────
+KEEP_DAYS   = {'proxy_calls': 30, 'feature_events': 365, 'visits': 365}
+BACKUP_DAYS = 30
+
+def prune_db():
+    """Delete old rows. Deleted visits are added to a running total first, so
+    the visitor counter never goes down."""
+    now = int(time.time())
+    try:
+        with _db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            for table, days in KEEP_DAYS.items():
+                gone = db.execute(f'DELETE FROM {table} WHERE ts < ?', (now - days*86400,)).rowcount
+                if table == 'visits' and gone:
+                    db.execute("INSERT INTO meta VALUES ('archived_visits', ?) "
+                               'ON CONFLICT(key) DO UPDATE SET value = value + excluded.value', (gone,))
+    except Exception as e:
+        safe_print(f'  DB ✗  prune_db: {e}')
+    # The pre-upgrade copy still holds reversible IP hashes: don't keep it forever.
+    backup = DB_PATH + '.before-0.8.2.bak'
+    try:
+        if os.path.getmtime(backup) < now - BACKUP_DAYS*86400:
+            os.remove(backup)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        safe_print(f'  DB ✗  removing old backup: {e}')
+
+def _prune_daily():
+    while True:
+        time.sleep(86400)
+        prune_db()
+
 # ── GeoIP (best-effort, country-level only) ───────────────────────────────────
 # Cached by ip_hash (not the raw IP) so a returning visitor costs one lookup
 # per day, not one per page load. The raw IP only ever exists in memory for
 # the duration of the outbound lookup request — it's never written to disk.
+# No lookup is needed when Cloudflare already says the country (_client_country).
 _geoip_cache = {}   # ip_hash -> (country_code_or_None, looked_up_at)
 _GEOIP_TTL   = 86400
 
@@ -154,11 +202,11 @@ def geoip_lookup(ip: str, ip_hash: str):
     cc = None
     try:
         req = urllib.request.Request(
-            f'http://ip-api.com/json/{urllib.parse.quote(ip)}?fields=countryCode',
+            f'https://api.country.is/{urllib.parse.quote(ip)}',
             headers={'User-Agent': 'HF-WATCH/2.0'}
         )
-        with urllib.request.urlopen(req, timeout=4) as r:
-            cc = json.loads(r.read()).get('countryCode') or None
+        with urllib.request.urlopen(req, context=ssl_ctx, timeout=4) as r:
+            cc = json.loads(r.read(4096)).get('country') or None
     except Exception as e:
         safe_print(f'  GeoIP ✗  {e}')
     if len(_geoip_cache) > 10000:
@@ -166,7 +214,7 @@ def geoip_lookup(ip: str, ip_hash: str):
     _geoip_cache[ip_hash] = (cc, time.time())
     return cc
 
-def record_visit(ip: str):
+def record_visit(ip: str, country=None):
     """Log a page load. IP is hashed with a secret key — never stored in plain text.
     The country lookup is resolved in a background thread and back-filled
     afterward, so a slow or unreachable geoip service never delays the
@@ -175,11 +223,13 @@ def record_visit(ip: str):
     ts      = int(time.time())
     try:
         with _db() as db:
-            cur = db.execute('INSERT INTO visits (ip_hash, ts, country) VALUES (?,?,NULL)', (ip_hash, ts))
+            cur = db.execute('INSERT INTO visits (ip_hash, ts, country) VALUES (?,?,?)', (ip_hash, ts, country))
             db.commit()
             row_id = cur.lastrowid
     except Exception as e:
         safe_print(f'  DB ✗  record_visit: {e}')
+        return
+    if country:
         return
     threading.Thread(target=_backfill_visit_country, args=(ip, ip_hash, row_id), daemon=True).start()
 
@@ -225,7 +275,10 @@ def get_stats() -> dict:
             active = db.execute(
                 'SELECT COUNT(DISTINCT ip_hash) FROM visits WHERE ts >= ?', (hour_ago,)
             ).fetchone()[0]
-            total = db.execute('SELECT COUNT(*) FROM visits').fetchone()[0] + STATS_SEED
+            total = db.execute(
+                'SELECT (SELECT COUNT(*) FROM visits) + '
+                "COALESCE((SELECT value FROM meta WHERE key='archived_visits'), 0)"
+            ).fetchone()[0] + STATS_SEED
         return {'active': active, 'total': total}
     except Exception as e:
         safe_print(f'  DB ✗  get_stats: {e}')
@@ -233,7 +286,7 @@ def get_stats() -> dict:
 
 def get_analytics() -> dict:
     """Fuller breakdown for the Settings → Analytics panel: 30-day traffic
-    trend, all-time hour-of-day distribution, upstream proxy health, top
+    trend, hour-of-day distribution, upstream proxy health, top
     client-reported feature events, and top visitor countries."""
     since30 = int(time.time()) - 30*86400
     try:
@@ -336,6 +389,7 @@ LIMITS = {
     'track': (60,   1200),
     'qrz':   (60,   300),
     'owm':   (1000, 6000),
+    'admin': (10,   100),    # wrong keys only
 }
 
 class CachedFetch:
@@ -367,8 +421,11 @@ def parse_spots(data: bytes) -> list:
     if not isinstance(spots_raw, dict) or not spots_raw:
         return []
 
+    # Newest first: spot ids count up, and the page keeps the first ones it gets
+    ordered = sorted(spots_raw.items(), key=lambda kv: int(kv[0]) if kv[0].isdecimal() else 0, reverse=True)
+
     spots = []
-    for spot_id, arr in spots_raw.items():
+    for spot_id, arr in ordered:
         try:
             if not isinstance(arr, list) or len(arr) < 3:
                 continue
@@ -406,18 +463,30 @@ def parse_spots(data: bytes) -> list:
 
     return spots
 
+DX_URLS = ('https://www.dxwatch.com/dxsd1/s.php?c=100',
+           'http://www.dxwatch.com/dxsd1/s.php?c=100')
+_https_retry_at = 0.0   # after an HTTPS failure, go straight to HTTP until then
+
 def load_spots():
-    """→ (ok, spots list or {'error': ...}) from the DX cluster."""
-    try:
-        _, data = fetch_url('http://www.dxwatch.com/dxsd1/s.php?c=100')
-        spots = parse_spots(data)
-        if spots:
-            safe_print(f'  DX ✓  {len(spots)} spots')
-            record_proxy_call('dx', True)
-            return True, spots
-        safe_print(f'  DX ✗  0 spots parsed from {len(data)}b')
-    except Exception as e:
-        safe_print(f'  DX ✗  {type(e).__name__}: {e}')
+    """→ (ok, spots list or {'error': ...}) from the DX cluster. Uses HTTPS, and
+    plain HTTP only when that doesn't work."""
+    global _https_retry_at
+    for url in DX_URLS:
+        secure = url.startswith('https')
+        if secure and time.monotonic() < _https_retry_at:
+            continue
+        try:
+            _, data = fetch_url(url, timeout=8)
+            spots = parse_spots(data)
+            if spots:
+                safe_print(f'  DX ✓  {len(spots)} spots ({url.split(":")[0]})')
+                record_proxy_call('dx', True)
+                return True, spots
+            safe_print(f'  DX ✗  0 spots parsed from {len(data)}b')
+        except Exception as e:
+            safe_print(f'  DX ✗  {type(e).__name__}: {e}')
+        if secure:
+            _https_retry_at = time.monotonic() + 3600
     record_proxy_call('dx', False)
     return False, {'error': 'DX cluster unavailable'}
 
@@ -444,17 +513,19 @@ STATIC = {
     '/':              ('index.html',  'text/html; charset=utf-8'),
     '/index.html':    ('index.html',  'text/html; charset=utf-8'),
     '/hf-watch.html': ('index.html',  'text/html; charset=utf-8'),
+    '/app.js':        ('app.js',      'text/javascript; charset=utf-8'),
+    '/style.css':     ('style.css',   'text/css; charset=utf-8'),
     '/leaflet.js':    ('leaflet.js',  'text/javascript; charset=utf-8'),
     '/leaflet.css':   ('leaflet.css', 'text/css; charset=utf-8'),
 }
 
 # Content-Security-Policy for the page: the second line of defence if some
-# untrusted text ever reaches innerHTML unescaped. The page's own <script> is
-# allowed by hash, so injected scripts and on*="" attributes don't run.
+# untrusted text ever reaches innerHTML unescaped. Scripts only run from this
+# server's own files, so inline <script> and on*="" attributes don't run.
 # A new external data source or image host must be added here.
 PAGE_CSP = '; '.join((
     "default-src 'none'",
-    "script-src 'self' {hashes}",
+    "script-src 'self'",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     'font-src https://fonts.gstatic.com',
     "img-src 'self' data: https://server.arcgisonline.com https://tile.openstreetmap.org "
@@ -466,13 +537,6 @@ PAGE_CSP = '; '.join((
 ))
 DATA_CSP = "default-src 'none'; frame-ancestors 'none'"
 
-def page_csp(html: bytes) -> str:
-    # Browsers hash the script after normalising line endings.
-    text = html.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
-    hashes = [base64.b64encode(hashlib.sha256(m).digest()).decode('ascii')
-              for m in re.findall(rb'<script>(.*?)</script>', text, re.S)]
-    return PAGE_CSP.replace('{hashes}', ' '.join(f"'sha256-{h}'" for h in hashes))
-
 # ── Request validation ────────────────────────────────────────────────────────
 MAX_BODY    = 4096
 OWM_PATH    = re.compile(r'/owm/((?:clouds|wind|temp|precipitation)_new/\d{1,2}/\d{1,8}/\d{1,8}\.png)'
@@ -480,7 +544,7 @@ OWM_PATH    = re.compile(r'/owm/((?:clouds|wind|temp|precipitation)_new/\d{1,2}/
 QRZ_KEY     = re.compile(r'[A-Za-z0-9-]{1,64}')
 QRZ_OPTIONS = re.compile(r'MAX:\d{1,4},AFTERLOGID:\d{1,20}')
 
-# Everything index.html reports through track(). /track is open to anyone, so
+# Everything app.js reports through track(). /track is open to anyone, so
 # only these exact values are stored.
 TRACK_EVENTS = {
     'view':            {'grid', 'aurora', 'solar', 'weather'},
@@ -507,6 +571,11 @@ class Handler(BaseHTTPRequestHandler):
                 continue
         return self.client_address[0]
 
+    def _client_country(self):
+        """Country code from Cloudflare, when it sends one (XX = unknown, T1 = Tor)."""
+        cc = self.headers.get('CF-IPCountry', '')
+        return cc if re.fullmatch(r'[A-Z]{2}', cc) and cc != 'XX' else None
+
     def _allow(self, bucket):
         each, everyone = LIMITS[bucket]
         return _limiter.allow((bucket, self._client_ip()), each) and \
@@ -524,7 +593,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/stats':
             self._json_response(get_stats())
         elif path == '/analytics':
-            self._json_response(get_analytics())
+            self._serve_analytics()
         else:
             self._serve_static(path)
 
@@ -589,8 +658,8 @@ class Handler(BaseHTTPRequestHandler):
             body = f.read()
         is_page = name == 'index.html'
         if is_page and self.command == 'GET' and self._allow('visit'):
-            record_visit(self._client_ip())
-        csp  = page_csp(body) if is_page else DATA_CSP
+            record_visit(self._client_ip(), self._client_country())
+        csp  = PAGE_CSP if is_page else DATA_CSP
         etag = f'"{hashlib.sha256(body).hexdigest()[:32]}"'
         # Proxies may weaken the tag (W/"...") when they compress the response.
         if etag in self.headers.get('If-None-Match', ''):
@@ -602,8 +671,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(200, ctype, body, cache='no-cache', csp=csp, extra=[('ETag', etag)])
 
+    def _serve_analytics(self):
+        if not ADMIN_KEY:
+            self._json_response({'error': 'Not set up: HFW_ADMIN_KEY is missing on the server'}, 403)
+            return
+        # Percent-encoded by the page, because headers can't carry every character
+        given = urllib.parse.unquote(self.headers.get('X-Admin-Key', ''))
+        if hmac.compare_digest(given.encode('utf-8', 'replace'), ADMIN_KEY.encode('utf-8', 'replace')):
+            self._json_response(get_analytics())
+        elif self._allow('admin'):
+            self._json_response({'error': 'Wrong key'}, 403)
+        else:
+            self._json_response({'error': 'Too many attempts — wait a minute'}, 429)
+
     def _track_event(self):
-        """Client-reported UI interaction — see track() in index.html."""
+        """Client-reported UI interaction — see track() in app.js."""
         body = self._read_json()
         if body is None:
             return
@@ -734,6 +816,7 @@ if __name__ == '__main__':
 ''')
     try:
         init_db()
+        threading.Thread(target=_prune_daily, daemon=True).start()
         ThreadingHTTPServer(('', PORT), Handler).serve_forever()
     except KeyboardInterrupt:
         safe_print('\n  Stopped.')

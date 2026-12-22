@@ -4,3 +4,4 @@ hfwatch-stats.db-wal
 __pycache__/
 .claude/
 *.db.key
+*.db.*bak*

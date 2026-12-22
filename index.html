@@ -1229,6 +1229,7 @@ body.panel-open .leaflet-control-zoom { display: none !important; }
 //     between visitors for 25 s / 4 min.
 //   - Fix: visitor IP hashes are keyed with a secret (HFW_HASH_KEY, or a generated
 //     file beside the stats DB). Existing rows are upgraded on first start.
+//     A copy of the DB is saved beside it first (*.before-0.8.2.bak).
 //   - Leaflet is loaded from this server instead of unpkg.com.
 // v0.8.1 (2026-09-25)
 //   - Fix: greyline "squared off" near the poles at the equinoxes. computeTerminator()

@@ -98,8 +98,31 @@ def init_db():
         )''')
         db.execute('CREATE INDEX IF NOT EXISTS idx_feature_ts ON feature_events(ts)')
         db.commit()
+    _upgrade_ip_hashes()
+    safe_print(f'  DB    stats → {DB_PATH}')
 
-        # One-time upgrade: replace the old unkeyed IP hashes with keyed ones.
+def _upgrade_ip_hashes():
+    """One-time upgrade: replace the old unkeyed IP hashes with keyed ones,
+    after saving a copy of the database next to it. If the copy can't be made
+    nothing is changed, and the next start tries again."""
+    with _db() as db:
+        if db.execute('PRAGMA user_version').fetchone()[0] >= 1:
+            return
+        if db.execute('SELECT 1 FROM visits LIMIT 1').fetchone():
+            backup, partial = DB_PATH + '.before-0.8.2.bak', DB_PATH + '.bak.tmp'
+            try:
+                if not os.path.exists(backup):
+                    dst = sqlite3.connect(partial)
+                    try:
+                        db.backup(dst)
+                    finally:
+                        dst.close()
+                    os.chmod(partial, 0o600)
+                    os.replace(partial, backup)
+            except (OSError, sqlite3.Error) as e:
+                safe_print(f'  DB ✗  backup failed, IP hashes not upgraded: {e}')
+                return
+            safe_print(f'  DB    backup → {backup}')
         # user_version is set in the same transaction, so it can't run twice.
         db.create_function('keyed', 1, _keyed, deterministic=True)
         db.execute('BEGIN IMMEDIATE')
@@ -107,7 +130,6 @@ def init_db():
             db.execute('UPDATE visits SET ip_hash = keyed(ip_hash)')
             db.execute('PRAGMA user_version = 1')
         db.commit()
-    safe_print(f'  DB    stats → {DB_PATH}')
 
 # ── GeoIP (best-effort, country-level only) ───────────────────────────────────
 # Cached by ip_hash (not the raw IP) so a returning visitor costs one lookup

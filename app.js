@@ -1,5 +1,5 @@
 // HF·WATCH dashboard. Version history is in CHANGELOG.md.
-const APP_VERSION = '0.9.0';
+const APP_VERSION = '0.10.0';
 document.getElementById('app-version').textContent = 'v' + APP_VERSION;
 // ══════════════════════════════════════════
 // HTML ESCAPING
@@ -56,9 +56,9 @@ setInterval(tickClock,1000); tickClock();
 // ══════════════════════════════════════════
 let _activeMap='grid';
 
-function switchMap(id) {
+function switchMap(id, restoring = false) {
   _activeMap = id;
-  track('view', id);
+  if (!restoring) track('view', id);
   document.querySelectorAll('.msel-btn').forEach(b => b.classList.toggle('active', b.dataset.map===id));
   document.querySelectorAll('.map-view').forEach(v => v.classList.remove('active'));
   document.getElementById('mv-'+id).classList.add('active');
@@ -1329,7 +1329,9 @@ async function initWeatherMap(){
     });
   });
 
-  loadRadarTile();
+  // Usually radar, but a reload after an update can restore another mode
+  document.querySelectorAll('.wx-mode-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === _wxMode));
+  setWxMode(_wxMode);
 }
 
 // Fetch and display the most recent RainViewer radar snapshot (no animation)
@@ -2248,6 +2250,63 @@ setInterval(() => {
 }, 1000);
 
 // ══════════════════════════════════════════
+// RELOAD AFTER AN UPDATE
+// ══════════════════════════════════════════
+// /stats carries a fingerprint of the page's files. When it changes, a new
+// version is live: reload once nobody is using the page, and come back with the
+// same view and layers. (The map position and settings are always saved.)
+const RELOAD_IDLE_MS = 60 * 1000;
+let _siteVersion = null, _newVersion = null, _lastInput = 0;
+
+['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach(type =>
+  window.addEventListener(type, () => { _lastInput = Date.now(); }, { passive: true, capture: true }));
+
+function noteSiteVersion(version) {
+  if (!version) return;
+  if (!_siteVersion) _siteVersion = version;
+  _newVersion = version === _siteVersion ? null : version;
+}
+
+function reloadIfUpdated() {
+  if (!_newVersion || Date.now() - _lastInput < RELOAD_IDLE_MS) return;
+  if (document.getElementById('settings-overlay').classList.contains('open')) return;
+  try {
+    // Never reload twice for one version, so a half-finished deploy can't cause a loop
+    if (sessionStorage.getItem('hfw_reloaded_for') === _newVersion) return;
+    sessionStorage.setItem('hfw_reloaded_for', _newVersion);
+    sessionStorage.setItem('hfw_restore', JSON.stringify({
+      view:     _activeMap,
+      wxMode:   _wxMode,
+      grid:     document.getElementById('chk-fields').checked,
+      greyline: _gridGreyOn,
+      dx:       _dxActive,
+      dxMode:   _dxModeFilter,
+      log:      _logActive,
+    }));
+  } catch(e) { return; }
+  location.reload();
+}
+setInterval(reloadIfUpdated, 15 * 1000);
+
+(function restoreAfterReload() {
+  let was = null;
+  try {
+    was = JSON.parse(sessionStorage.getItem('hfw_restore'));
+    sessionStorage.removeItem('hfw_restore');
+  } catch(e) {}
+  if (!was) return;
+  for (const [id, on] of [['chk-fields', was.grid], ['chk-greyline', was.greyline]]) {
+    const box = document.getElementById(id);
+    if (box.checked !== on) box.click();
+  }
+  if (was.dx !== _dxActive) dxToggle();
+  if (_dxActive) document.getElementById('dx-mode-filter').value = _dxModeFilter = was.dxMode;
+  if (was.log && !_logActive && _logContacts.length) logToggle();
+  _wxMode = was.wxMode;
+  if (was.view !== _activeMap) switchMap(was.view, true);
+})();
+
+// ══════════════════════════════════════════
 // VISITOR STATS  (polls /stats every 5 min)
 // ══════════════════════════════════════════
 (function() {
@@ -2265,6 +2324,7 @@ setInterval(() => {
       const r = await fetch('/stats', { cache: 'no-store' });
       if (!r.ok) return;
       const d = await r.json();
+      noteSiteVersion(d.version);
       if (d.error) return;
       el.textContent = `Active: ${fmt(d.active)}  |  Visits: ${fmt(d.total)}`;
       el.style.display = 'inline';

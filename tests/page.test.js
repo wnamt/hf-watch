@@ -159,3 +159,36 @@ test('analytics open only with the owner key', async () => {
   await page.waitForSelector('#an-body', { state: 'visible' });
   assert.match(await page.textContent('#an-proxies'), /DX Cluster100%/);
 });
+
+test('an open dashboard reloads after an update and keeps its view', async () => {
+  await open({ storage: { hfw_log: JSON.stringify([{ CALL: 'W1AW', GRIDSQUARE: 'FN31' }]), hfw_grid: 'DN17', hfw_owmkey: 'abc' } });
+  await page.waitForFunction(() => _siteVersion);
+  await page.click('label:has(#chk-greyline)');
+  await page.selectOption('#dx-mode-filter', 'cw');
+  await page.click('#log-live-btn');
+  await page.click('.msel-btn[data-map=weather]');
+  await page.waitForFunction(() => _wxLayer);
+  await page.click('.wx-mode-btn[data-mode=clouds]');
+  await page.evaluate(() => { window.OLD = true; });
+  const stillOld = () => page.evaluate(() => { reloadIfUpdated(); return window.OLD === true; });
+
+  assert.ok(await stillOld(), 'no update yet');
+  await page.evaluate(() => noteSiteVersion('new'));
+  assert.ok(await stillOld(), 'someone is using it');
+  await page.click('#settings-btn');
+  await page.evaluate(() => { _lastInput = 0; });
+  assert.ok(await stillOld(), 'settings are open');
+  await page.click('#sp-close-btn');
+
+  await Promise.all([page.waitForEvent('load'), page.evaluate(() => { _lastInput = 0; setTimeout(reloadIfUpdated); })]);
+  await page.waitForFunction(() => _wxLayer);
+  assert.deepEqual(await page.evaluate(() => ({
+    old: window.OLD, view: _activeMap, wx: _wxMode, wxBtn: document.querySelector('.wx-mode-btn.active').dataset.mode,
+    grey: _gridGreyOn, dx: _dxActive, dxMode: document.getElementById('dx-mode-filter').value, log: _logActive,
+  })), { old: undefined, view: 'weather', wx: 'clouds', wxBtn: 'clouds', grey: true, dx: true, dxMode: 'cw', log: true });
+
+  // The same version never triggers a second reload
+  await page.evaluate(() => { window.OLD = true; noteSiteVersion('first'); noteSiteVersion('new'); _lastInput = 0; });
+  assert.ok(await stillOld());
+  assert.deepEqual(errors, []);
+});

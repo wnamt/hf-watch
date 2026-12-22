@@ -519,6 +519,17 @@ STATIC = {
     '/leaflet.css':   ('leaflet.css', 'text/css; charset=utf-8'),
 }
 
+def _site_version() -> str:
+    h = hashlib.sha256()
+    for name in sorted({name for name, _ in STATIC.values()}):
+        with open(name, 'rb') as f:
+            h.update(f.read())
+    return h.hexdigest()[:16]
+
+# Changes whenever the page's files do. Sent with /stats, so that open
+# dashboards notice an update and reload themselves.
+SITE_VERSION = _site_version()
+
 # Content-Security-Policy for the page: the second line of defence if some
 # untrusted text ever reaches innerHTML unescaped. Scripts only run from this
 # server's own files, so inline <script> and on*="" attributes don't run.
@@ -591,7 +602,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/hamqsl':
             self._proxy_hamqsl()
         elif path == '/stats':
-            self._json_response(get_stats())
+            self._json_response({**get_stats(), 'version': SITE_VERSION})
         elif path == '/analytics':
             self._serve_analytics()
         else:

@@ -6,8 +6,8 @@
 <title>HF·WATCH — Ham Radio Digital Signage</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Orbitron:wght@400;600;900&family=Share+Tech+Mono&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin=""/>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<link rel="stylesheet" href="leaflet.css"/>
+<script src="leaflet.js"></script>
 <style>
 :root {
   /* Standard theme defaults — overridden by applyTheme() on load */
@@ -803,7 +803,7 @@ body.panel-open .leaflet-control-zoom { display: none !important; }
 <!-- HEADER -->
 <header>
   <div style="display:flex;flex-direction:column;gap:2px;padding-right:24px;border-right:1px solid var(--border-lit);flex-shrink:0;">
-    <div class="logo" style="border-right:none;padding-right:0;">HF·WATCH<sup>v0.8.1</sup></div>
+    <div class="logo" style="border-right:none;padding-right:0;">HF·WATCH<sup>v0.8.2</sup></div>
     <div class="header-dev-warning" style="font-family:'DM Mono',monospace;font-size:.3rem;color:#cc2222;letter-spacing:.1em;line-height:1;">UNDER DEVELOPMENT · SUBJECT TO CHANGE</div>
   </div>
   <div id="hdr-callsign" class="empty">⚙ SET CALLSIGN</div>
@@ -889,11 +889,11 @@ body.panel-open .leaflet-control-zoom { display: none !important; }
         <div class="aurora-dual">
           <div class="aurora-hem">
             <div class="aurora-hem-title">☆ Northern Hemisphere</div>
-            <img id="aurora-north" class="aurora-img" src="" alt="NH Aurora" onerror="this.style.opacity='.2'">
+            <img id="aurora-north" class="aurora-img" src="" alt="NH Aurora">
           </div>
           <div class="aurora-hem">
             <div class="aurora-hem-title">☆ Southern Hemisphere</div>
-            <img id="aurora-south" class="aurora-img" src="" alt="SH Aurora" onerror="this.style.opacity='.2'">
+            <img id="aurora-south" class="aurora-img" src="" alt="SH Aurora">
           </div>
         </div>
       </div>
@@ -908,19 +908,19 @@ body.panel-open .leaflet-control-zoom { display: none !important; }
         <div class="solar-grid">
           <div class="solar-panel">
             <div class="solar-panel-title">AIA 193 — Hot Corona</div>
-            <img id="sol-193" class="solar-img" src="" alt="AIA 193" onerror="this.style.opacity='.2'">
+            <img id="sol-193" class="solar-img" src="" alt="AIA 193">
           </div>
           <div class="solar-panel">
             <div class="solar-panel-title">AIA 304 — Prominences</div>
-            <img id="sol-304" class="solar-img" src="" alt="AIA 304" onerror="this.style.opacity='.2'">
+            <img id="sol-304" class="solar-img" src="" alt="AIA 304">
           </div>
           <div class="solar-panel">
             <div class="solar-panel-title">AIA 171 — Magnetic Loops</div>
-            <img id="sol-171" class="solar-img" src="" alt="AIA 171" onerror="this.style.opacity='.2'">
+            <img id="sol-171" class="solar-img" src="" alt="AIA 171">
           </div>
           <div class="solar-panel">
             <div class="solar-panel-title">HMI — Sunspots</div>
-            <img id="sol-hmi" class="solar-img" src="" alt="HMI" onerror="this.style.opacity='.2'">
+            <img id="sol-hmi" class="solar-img" src="" alt="HMI">
           </div>
         </div>
       </div>
@@ -1052,7 +1052,7 @@ body.panel-open .leaflet-control-zoom { display: none !important; }
       <div class="sp-title">⚙ STATION SETTINGS</div>
       <div style="display:flex;align-items:center;gap:12px;">
         <div class="sp-hint">Click outside to save &amp; close</div>
-        <button id="sp-close-btn" onclick="closeSettings()" style="font-family:var(--font-ui);font-size:.52rem;letter-spacing:var(--ui-letter-spacing);background:transparent;border:1px solid var(--border-lit);color:var(--text-dim);cursor:pointer;padding:4px 10px;touch-action:manipulation;flex-shrink:0;" title="Save and close">✕</button>
+        <button id="sp-close-btn" style="font-family:var(--font-ui);font-size:.52rem;letter-spacing:var(--ui-letter-spacing);background:transparent;border:1px solid var(--border-lit);color:var(--text-dim);cursor:pointer;padding:4px 10px;touch-action:manipulation;flex-shrink:0;" title="Save and close">✕</button>
       </div>
     </div>
 
@@ -1127,8 +1127,8 @@ body.panel-open .leaflet-control-zoom { display: none !important; }
         <label class="sp-lbl" for="s-owmkey">OpenWeatherMap Key</label>
         <div class="sp-inline" style="gap:6px;">
           <input class="sp-input" id="s-owmkey" type="password" placeholder="Paste free API key" maxlength="64" autocomplete="off" spellcheck="false" style="width:160px;">
-          <button class="go-btn" type="button" onclick="toggleKeyVis('s-owmkey',this)" style="padding:4px 9px;font-size:.6rem;">👁</button>
-          <a href="https://openweathermap.org/api" target="_blank" class="sp-unit" style="color:var(--amber-dim);">Get free key ↗</a>
+          <button class="go-btn" type="button" data-keyvis="s-owmkey" style="padding:4px 9px;font-size:.6rem;">👁</button>
+          <a href="https://openweathermap.org/api" target="_blank" rel="noopener" class="sp-unit" style="color:var(--amber-dim);">Get free key ↗</a>
         </div>
       </div>
     </div>
@@ -1147,7 +1147,7 @@ body.panel-open .leaflet-control-zoom { display: none !important; }
         <label class="sp-lbl" for="s-qrzkey">QRZ API Key</label>
         <div class="sp-inline" style="gap:6px;">
           <input class="sp-input" id="s-qrzkey" type="password" placeholder="QRZ logbook API key" maxlength="20" autocomplete="off" style="width:145px;">
-          <button class="go-btn" type="button" onclick="toggleKeyVis('s-qrzkey',this)" style="padding:4px 9px;font-size:.6rem;">👁</button>
+          <button class="go-btn" type="button" data-keyvis="s-qrzkey" style="padding:4px 9px;font-size:.6rem;">👁</button>
           <button class="go-btn" id="sp-qrz-sync-btn" style="padding:5px 12px;">↓ Sync QRZ Log</button>
         </div>
       </div>
@@ -1217,6 +1217,20 @@ body.panel-open .leaflet-control-zoom { display: none !important; }
 //   MINOR — new features, backward compatible
 //   PATCH — bug fixes, tweaks, minor adjustments
 //
+// v0.8.2 (2026-12-22) — security release
+//   - Fix: outside text (DX spots, HamQSL, NOAA alerts, HamDB, log files, analytics)
+//     is now escaped with esc() before it goes into the page.
+//   - Fix: start.py serves only index.html, leaflet.js and leaflet.css — not
+//     everything in its folder. New assets must be added to STATIC there.
+//   - New: Content-Security-Policy. New external hosts must be added to PAGE_CSP
+//     in start.py, and inline on*="" attributes no longer work.
+//   - Fix: /track, /qrz-log and /owm validate their input, are rate limited, and
+//     can't be called from other websites. DX and HamQSL replies are shared
+//     between visitors for 25 s / 4 min.
+//   - Fix: visitor IP hashes are keyed with a secret (HFW_HASH_KEY, or a generated
+//     file beside the stats DB). Existing rows are upgraded on first start.
+//     A copy of the DB is saved beside it first (*.before-0.8.2.bak).
+//   - Leaflet is loaded from this server instead of unpkg.com.
 // v0.8.1 (2026-09-25)
 //   - Fix: greyline "squared off" near the poles at the equinoxes. computeTerminator()
 //     stepped in fixed 1° increments; Mercator longitude compression near the poles
@@ -1379,7 +1393,17 @@ body.panel-open .leaflet-control-zoom { display: none !important; }
 //   - DX spot count increased to 50 rendered; server requests 100 for filter headroom
 // ══════════════════════════════════════════
 
-const APP_VERSION = '0.8.1';
+const APP_VERSION = '0.8.2';
+// ══════════════════════════════════════════
+// HTML ESCAPING
+// ══════════════════════════════════════════
+// Wrap every value that didn't originate in this file — API responses, DX
+// spots, log files, saved settings — before putting it into an HTML string.
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c =>
+    ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+}
+
 // ══════════════════════════════════════════
 // STATE
 // ══════════════════════════════════════════
@@ -1641,10 +1665,17 @@ function closeSettings() {
     if (el) el.type = 'password';
   });
   // Reset show buttons back to eye icon
-  document.querySelectorAll('[onclick^="toggleKeyVis"]').forEach(btn => btn.textContent = '👁');
+  document.querySelectorAll('[data-keyvis]').forEach(btn => btn.textContent = '👁');
   document.getElementById('settings-overlay').classList.remove('open');
   document.body.classList.remove('panel-open');
 }
+
+// No inline on*="" attributes: the Content-Security-Policy in start.py blocks them
+document.getElementById('sp-close-btn').addEventListener('click', closeSettings);
+document.querySelectorAll('[data-keyvis]').forEach(btn =>
+  btn.addEventListener('click', () => toggleKeyVis(btn.dataset.keyvis, btn)));
+document.querySelectorAll('.aurora-img, .solar-img').forEach(img =>
+  img.addEventListener('error', () => { img.style.opacity = '.2'; }));
 
 // Open on settings button
 document.getElementById('settings-btn').addEventListener('click', (e) => {
@@ -1766,7 +1797,7 @@ function xv(xml,tag){const el=xml&&xml.querySelector(tag);return el?el.textConte
 // ══════════════════════════════════════════
 function setBig(id,val,color){const el=document.getElementById(id);el.textContent=val;el.style.color=color||'var(--amber-bright)';el.style.textShadow='none';}
 function condClass(v){if(!v)return'cond cond-U';const l=v.toLowerCase();return l==='good'?'cond cond-G':l==='fair'?'cond cond-F':l==='poor'?'cond cond-P':'cond cond-U';}
-function condLabel(v){if(!v)return'–';const l=v.toLowerCase();return l==='good'?'GOOD':l==='fair'?'FAIR':l==='poor'?'POOR':v.toUpperCase();}
+function condLabel(v){if(!v)return'–';const l=v.toLowerCase();return l==='good'?'GOOD':l==='fair'?'FAIR':l==='poor'?'POOR':esc(v.toUpperCase());}
 
 function renderSFI(xml,noaa){
   const raw=xml?xv(xml,'solarflux'):null, v=raw?parseInt(raw):(noaa?.sfi?Math.round(noaa.sfi):NaN);
@@ -1953,7 +1984,7 @@ let   _alertTipTimer = null;
 
 function showAlertTip(e, fullMsg, time, isWarn) {
   clearTimeout(_alertTipTimer);
-  _alertTip.innerHTML = `<span class="tt-time">${time}</span>${fullMsg.trim()}`;
+  _alertTip.innerHTML = `<span class="tt-time">${esc(time)}</span>${esc(fullMsg.trim())}`;
   _alertTip.className = isWarn ? 'warn' : '';
   _alertTip.style.display = 'block';
   positionAlertTip(e);
@@ -2011,8 +2042,8 @@ function renderAlerts(data) {
     const time     = (a.issue_time || '').substring(0, 16);
     const isWarn   = /warning|storm|watch/i.test(headline);
     return `<div class="alert-row" data-idx="${i}">`
-      + `<span class="alert-time">${time}</span>`
-      + `<span class="alert-msg${isWarn ? ' warn' : ''}">${headline.substring(0, 100)}</span>`
+      + `<span class="alert-time">${esc(time)}</span>`
+      + `<span class="alert-msg${isWarn ? ' warn' : ''}">${esc(headline.substring(0, 100))}</span>`
       + `</div>`;
   }).join('');
 
@@ -2041,14 +2072,14 @@ function vhfCondClass(v){
   if(/\bclosed\b|\bpoor\b|\bquiet\b|\bunlikely\b/.test(l)) return'cond cond-P';
   return'cond cond-U';
 }
-function vhfCondLabel(v){ return v?v.replace(/band /i,'').toUpperCase():'–'; }
+function vhfCondLabel(v){ return v?esc(v.replace(/band /i,'').toUpperCase()):'–'; }
 
 // Row renderers — returns a <tr> string
 function vhfCondRow(label,val){
   return`<tr><td><span class="band-name">${label}</span></td><td><span class="${vhfCondClass(val)}">${vhfCondLabel(val)}</span></td></tr>`;
 }
 function vhfTextRow(label,val,color='var(--text-primary)'){
-  return`<tr><td><span class="band-name">${label}</span></td><td style="text-align:right;font-family:var(--font-ui);font-size:.56rem;color:${color};padding-right:4px;">${val}</td></tr>`;
+  return`<tr><td><span class="band-name">${label}</span></td><td style="text-align:right;font-family:var(--font-ui);font-size:.56rem;color:${color};padding-right:4px;">${esc(val)}</td></tr>`;
 }
 
 function renderVHF(xml,noaa,kp){
@@ -2328,9 +2359,9 @@ async function lookupCallsign(call) {
         text-align:center;
         min-width:120px;
       ">
-        <div style="font-size:22px;font-weight:900;color:${tAmber};letter-spacing:.18em;line-height:1.1;">${rec.call}</div>
-        <div style="font-size:13px;color:${tText};margin-top:4px;font-family:'DM Mono',monospace;letter-spacing:.06em;line-height:1.3;">${name}</div>
-        <div style="font-size:11px;color:${tTextDim};margin-top:3px;font-family:'DM Mono',monospace;letter-spacing:.04em;">${grid}${loc?' · '+loc:''}</div>
+        <div style="font-size:22px;font-weight:900;color:${tAmber};letter-spacing:.18em;line-height:1.1;">${esc(rec.call)}</div>
+        <div style="font-size:13px;color:${tText};margin-top:4px;font-family:'DM Mono',monospace;letter-spacing:.06em;line-height:1.3;">${esc(name)}</div>
+        <div style="font-size:11px;color:${tTextDim};margin-top:3px;font-family:'DM Mono',monospace;letter-spacing:.04em;">${esc(grid)}${loc?' · '+esc(loc):''}</div>
       </div>
       <div style="
         position:absolute;left:50%;transform:translateX(-50%);
@@ -2437,7 +2468,7 @@ function goToGrid(g,animate=true,moveMap=true){
     const mc = themeColor('--amber-bright');
     const mb = themeColor('--bg2');
     const mb2 = themeColor('--border-lit');
-    mkGroup.addLayer(L.marker([center[0],center[1]+offset],{icon:L.divIcon({html:`<div style="font-family:${themeColor("--font-ui")};font-size:11px;font-weight:700;color:${mc};white-space:nowrap;background:${mb};padding:2px 7px;border:1px solid ${mb2};display:inline-block;transform:translate(-50%,-100%) translateY(-6px)">${label}</div>`,iconSize:null,iconAnchor:[0,0],className:''})}));
+    mkGroup.addLayer(L.marker([center[0],center[1]+offset],{icon:L.divIcon({html:`<div style="font-family:${themeColor("--font-ui")};font-size:11px;font-weight:700;color:${mc};white-space:nowrap;background:${mb};padding:2px 7px;border:1px solid ${mb2};display:inline-block;transform:translate(-50%,-100%) translateY(-6px)">${esc(label)}</div>`,iconSize:null,iconAnchor:[0,0],className:''})}));
   });
   _gridLayers.hl=hlGroup.addTo(map);
   _gridLayers.mk=mkGroup.addTo(map);
@@ -3118,8 +3149,8 @@ function dxAddSpot(spot, now) {
     if (_dxOpenPopup) { map.removeLayer(_dxOpenPopup); _dxOpenPopup = null; }
     const html = `
       <div class="dx-spot-label" style="color:${color};border-color:${color};transform:translate(-50%,-115%)">
-        <div class="dx-label-call" style="color:${color}">${spot.dx}</div>
-        <div class="dx-label-info">${freqMHz} MHz &nbsp; de ${spot.de} &nbsp; ${(spot.time || '').substring(0, 12)}</div>
+        <div class="dx-label-call" style="color:${color}">${esc(spot.dx)}</div>
+        <div class="dx-label-info">${freqMHz} MHz &nbsp; de ${esc(spot.de)} &nbsp; ${esc((spot.time || '').substring(0, 12))}</div>
       </div>`;
     _dxOpenPopup = L.marker([dxLat, popDxLon], {
       icon: L.divIcon({ html, iconSize: null, iconAnchor: [0, 0], className: '' }),
@@ -3318,7 +3349,7 @@ function logRender() {
       if (_logOpenPopup) { map.removeLayer(_logOpenPopup); _logOpenPopup = null; }
       const html = `
         <div class="log-spot-label" style="color:${color};border-color:${color};transform:translate(-50%,-115%)">
-          <div class="log-label-call" style="color:${color};margin-top:2px;">${dateStr}  ${timeStr}</div>
+          <div class="log-label-call" style="color:${color};margin-top:2px;">${esc(dateStr)}  ${esc(timeStr)}</div>
         </div>`;
       _logOpenPopup = L.marker([lat, popLon], {
         icon: L.divIcon({ html, iconSize: null, iconAnchor: [0,0], className: '' }),
@@ -3707,12 +3738,12 @@ async function loadAnalytics() {
 
   // Top countries
   countriesEl.innerHTML = data.countries.length
-    ? data.countries.map(c => `<div class="an-line">${flagEmoji(c.country)} ${c.country}<span class="an-val">${c.count}</span></div>`).join('')
+    ? data.countries.map(c => `<div class="an-line">${flagEmoji(c.country)} ${esc(c.country)}<span class="an-val">${c.count}</span></div>`).join('')
     : '<span class="an-empty">No data yet</span>';
 
   // Feature usage
   featuresEl.innerHTML = data.features.length
-    ? data.features.map(f => `<div class="an-line">${f.event}${f.detail ? ': ' + f.detail : ''}<span class="an-val">${f.count}</span></div>`).join('')
+    ? data.features.map(f => `<div class="an-line">${esc(f.event)}${f.detail ? ': ' + esc(f.detail) : ''}<span class="an-val">${f.count}</span></div>`).join('')
     : '<span class="an-empty">No data yet</span>';
 }
 </script>

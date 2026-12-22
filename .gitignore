@@ -5,3 +5,5 @@ __pycache__/
 .claude/
 *.db.key
 *.db.*bak*
+node_modules/
+package-lock.json
